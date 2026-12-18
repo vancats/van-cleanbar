@@ -113,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             removeStatusItem()
         }
-        enforceAllRules(allowRestart: false)
+        enforceAllRules(forceProtectionFlip: true)
     }
 
     private func startBackgroundGuard() {
@@ -121,33 +121,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         workspaceObservers.append(
             nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.enforceAllRules(allowRestart: true)
+                    self?.enforceAllRules(forceProtectionFlip: true)
+                    try? await Task.sleep(for: .seconds(4))
+                    self?.enforceAllRules(forceProtectionFlip: true)
                 }
             }
         )
         workspaceObservers.append(
-            nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let bid = app?.bundleIdentifier ?? ""
                 Task { @MainActor [weak self] in
-                    self?.liveActivityEngine.applyMode(self?.store.settings.liveActivityMode ?? .allApps)
+                    guard let self else { return }
+                    self.liveActivityEngine.applyMode(self.store.settings.liveActivityMode)
+                    if bid == "com.apple.MenuBarAgent" || bid == MenuBarControlEngine.protectionIndicatorBundleID {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        self.enforceAllRules(forceProtectionFlip: true)
+                    }
                 }
             }
         )
 
         guardTimer?.invalidate()
-        guardTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+        guardTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.enforceAllRules(allowRestart: false)
+                self?.enforceAllRules(forceProtectionFlip: false)
             }
         }
     }
 
-    private func enforceAllRules(allowRestart: Bool) {
+    private func enforceAllRules(forceProtectionFlip: Bool) {
         let cfg = store.settings
         liveActivityEngine.applyMode(cfg.liveActivityMode)
         menuBarEngine.enforceRules(
             hideProtectionIcon: cfg.hideProtectionIcon,
             enforcedHiddenBundleIDs: cfg.enforcedHiddenBundleIDs,
-            allowRestart: allowRestart
+            forceProtectionFlip: forceProtectionFlip
         )
     }
 
@@ -218,13 +227,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menuBarEngine.setAppVisible(
             !next,
             bundleID: MenuBarControlEngine.protectionIndicatorBundleID,
-            restartMenuBar: true
+            restartMenuBar: !next
         ) { _ in }
         rebuildStatusMenu()
     }
 
     @objc private func refreshMenuBarAction() {
-        menuBarEngine.refreshMenuBarNow()
+        menuBarEngine.refreshMenuBarNow(rehideProtection: store.settings.hideProtectionIcon)
     }
 
     @objc private func checkUpdatesAction() {

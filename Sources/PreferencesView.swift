@@ -139,7 +139,7 @@ struct PreferencesView: View {
                         menuBarEngine.setAppVisible(
                             !newValue,
                             bundleID: MenuBarControlEngine.protectionIndicatorBundleID,
-                            restartMenuBar: true
+                            restartMenuBar: !newValue
                         ) { result in
                             handleEngineResult(result, successText: newValue ? "已隐藏系统保护覆盖图标" : "已恢复系统保护覆盖图标")
                         }
@@ -153,7 +153,7 @@ struct PreferencesView: View {
                 Spacer()
 
                 Button("刷新菜单栏") {
-                    menuBarEngine.refreshMenuBarNow {
+                    menuBarEngine.refreshMenuBarNow(rehideProtection: store.settings.hideProtectionIcon) {
                         store.statusMessage = "已刷新顶部菜单栏"
                         refreshMenuBarApps()
                     }
@@ -606,7 +606,8 @@ struct PreferencesView: View {
             menuBarApps[idx].isAllowed = visible
         }
 
-        menuBarEngine.setAppVisible(visible, bundleID: item.id, restartMenuBar: true) { result in
+        let shouldRestart = !item.isSystemProtectionIndicator ? false : visible
+        menuBarEngine.setAppVisible(visible, bundleID: item.id, restartMenuBar: shouldRestart) { result in
             handleEngineResult(result, successText: visible ? "已显示 \(item.displayName)" : "已隐藏 \(item.displayName)")
         }
     }

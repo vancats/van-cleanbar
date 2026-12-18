@@ -25,6 +25,8 @@ final class MenuBarControlEngine {
 
     private let workQueue = DispatchQueue(label: "me.vancats.cleanbar.menubar", qos: .userInitiated)
     private var lastRestartAt: Date = .distantPast
+    private var lastProtectionFlipAt: Date = .distantPast
+    private var isFlippingProtection = false
 
     // MARK: - Pure TrackedApplications Codec (unit-testable)
 
@@ -224,7 +226,7 @@ final class MenuBarControlEngine {
     func setAppVisible(
         _ visible: Bool,
         bundleID: String,
-        restartMenuBar: Bool = true,
+        restartMenuBar: Bool = false,
         completion: @escaping @MainActor (Result<Void, Error>) -> Void
     ) {
         workQueue.async {
@@ -232,20 +234,27 @@ final class MenuBarControlEngine {
                 let entries = try self.readTrackedArray()
                 if bundleID == Self.protectionIndicatorBundleID {
                     self.writeProtectionVisibility(visible)
-                }
-                let result = Self.updatingTrackedEntries(entries, bundleID: bundleID, allowed: visible)
-                if result.changed {
-                    try self.writeTrackedArray(result.entries)
-                } else if !visible && bundleID == Self.protectionIndicatorBundleID {
-                    // Live allowed -> disallowed flip helps MenuBarAgent drop an already-shown indicator
-                    let flippedOn = Self.updatingTrackedEntries(entries, bundleID: bundleID, allowed: true)
-                    try self.writeTrackedArray(flippedOn.entries)
-                    Thread.sleep(forTimeInterval: 0.35)
-                    let flippedOff = Self.updatingTrackedEntries(flippedOn.entries, bundleID: bundleID, allowed: false)
-                    try self.writeTrackedArray(flippedOff.entries)
-                }
-                if restartMenuBar {
-                    self.restartMenuBarAgent(throttled: false)
+                    if !visible {
+                        try self.liveFlipToHiddenSync(bundleID: bundleID)
+                    } else {
+                        let result = Self.updatingTrackedEntries(entries, bundleID: bundleID, allowed: true)
+                        if result.changed {
+                            try self.writeTrackedArray(result.entries)
+                        }
+                        if restartMenuBar {
+                            self.restartMenuBarAgent(throttled: false)
+                        }
+                    }
+                } else {
+                    let result = Self.updatingTrackedEntries(entries, bundleID: bundleID, allowed: visible)
+                    if result.changed {
+                        try self.writeTrackedArray(result.entries)
+                    } else if !visible {
+                        try self.liveFlipToHiddenSync(bundleID: bundleID)
+                    }
+                    if restartMenuBar {
+                        self.restartMenuBarAgent(throttled: false)
+                    }
                 }
                 DispatchQueue.main.async {
                     completion(.success(()))
@@ -258,10 +267,113 @@ final class MenuBarControlEngine {
         }
     }
 
+    /// Forces MenuBarAgent to observe a live `isAllowed: true -> false` transition without restarting
+    /// MenuBarAgent (restarting causes AXVisualSupportAgent to re-register its fallback icon).
+    private func liveFlipToHiddenSync(bundleID: String) throws {
+        let current = try readTrackedArray()
+        let onRes = Self.updatingTrackedEntries(current, bundleID: bundleID, allowed: true)
+        try writeTrackedArray(onRes.entries)
+        Thread.sleep(forTimeInterval: 1.2)
+        let afterOn = (try? readTrackedArray()) ?? onRes.entries
+        let offRes = Self.updatingTrackedEntries(afterOn, bundleID: bundleID, allowed: false)
+        try writeTrackedArray(offRes.entries)
+    }
+
+    func hideProtectionIndicatorNow(forceFlip: Bool = false, completion: (@MainActor (Bool) -> Void)? = nil) {
+        workQueue.async {
+            guard PermissionHelper.hasFullDiskAccess else {
+                if let completion { DispatchQueue.main.async { completion(false) } }
+                return
+            }
+            guard !self.isFlippingProtection else {
+                if let completion { DispatchQueue.main.async { completion(false) } }
+                return
+            }
+            let now = Date()
+            if !forceFlip && now.timeIntervalSince(self.lastProtectionFlipAt) < 15 {
+                if let completion { DispatchQueue.main.async { completion(false) } }
+                return
+            }
+            if !forceFlip && AXIsProcessTrusted() && !self.isProtectionIndicatorVisibleOnScreen() {
+                if let completion { DispatchQueue.main.async { completion(false) } }
+                return
+            }
+
+            self.isFlippingProtection = true
+            self.lastProtectionFlipAt = now
+            defer { self.isFlippingProtection = false }
+
+            self.writeProtectionVisibility(false)
+            let ok = (try? self.liveFlipToHiddenSync(bundleID: Self.protectionIndicatorBundleID)) != nil
+            if let completion {
+                DispatchQueue.main.async { completion(ok) }
+            }
+        }
+    }
+
+    private func isProtectionIndicatorVisibleOnScreen() -> Bool {
+        guard let app = NSRunningApplication.runningApplications(
+            withBundleIdentifier: Self.protectionIndicatorBundleID
+        ).first else {
+            return false
+        }
+        let axPID = app.processIdentifier
+        let appEl = AXUIElementCreateApplication(axPID)
+        AXUIElementSetMessagingTimeout(appEl, 0.2)
+
+        var extrasRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, "AXExtrasMenuBar" as CFString, &extrasRef) == .success,
+              let extrasRef,
+              CFGetTypeID(extrasRef) == AXUIElementGetTypeID() else {
+            return false
+        }
+        let extrasEl = extrasRef as! AXUIElement
+
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(extrasEl, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else {
+            return false
+        }
+
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.2)
+
+        for child in children {
+            var posRef: CFTypeRef?
+            var sizeRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(child, kAXPositionAttribute as CFString, &posRef) == .success,
+                  AXUIElementCopyAttributeValue(child, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                  let posRef, let sizeRef,
+                  CFGetTypeID(posRef) == AXValueGetTypeID(),
+                  CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
+                continue
+            }
+            var pos = CGPoint.zero
+            var size = CGSize.zero
+            AXValueGetValue(posRef as! AXValue, .cgPoint, &pos)
+            AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+            guard size.width > 4, size.height > 4 else { continue }
+
+            var hitEl: AXUIElement?
+            if AXUIElementCopyElementAtPosition(
+                systemWide,
+                Float(pos.x + size.width * 0.5),
+                Float(pos.y + size.height * 0.5),
+                &hitEl
+            ) == .success, let hitEl {
+                var hitPID: pid_t = 0
+                if AXUIElementGetPid(hitEl, &hitPID) == .success, hitPID == axPID {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     func enforceRules(
         hideProtectionIcon: Bool,
         enforcedHiddenBundleIDs: [String],
-        allowRestart: Bool,
+        forceProtectionFlip: Bool = false,
         completion: (@MainActor (Bool) -> Void)? = nil
     ) {
         workQueue.async {
@@ -273,14 +385,8 @@ final class MenuBarControlEngine {
                 return
             }
 
-            var targets = Set(enforcedHiddenBundleIDs)
-            if hideProtectionIcon {
-                targets.insert(Self.protectionIndicatorBundleID)
-                self.writeProtectionVisibility(false)
-            }
-
             var anyChanged = false
-            for bid in targets {
+            for bid in Set(enforcedHiddenBundleIDs) where bid != Self.protectionIndicatorBundleID {
                 let res = Self.updatingTrackedEntries(entries, bundleID: bid, allowed: false)
                 entries = res.entries
                 if res.changed { anyChanged = true }
@@ -288,8 +394,32 @@ final class MenuBarControlEngine {
 
             if anyChanged {
                 try? self.writeTrackedArray(entries)
-                if allowRestart {
-                    self.restartMenuBarAgent(throttled: true)
+            }
+
+            if hideProtectionIcon {
+                self.writeProtectionVisibility(false)
+                let needsFlip: Bool
+                if forceProtectionFlip {
+                    needsFlip = true
+                } else if AXIsProcessTrusted() {
+                    needsFlip = self.isProtectionIndicatorVisibleOnScreen()
+                } else {
+                    // Without Accessibility permission, check if entry was missing/allowed or first pass
+                    let parsed = Self.parseTrackedEntries(entries)
+                    let currentlyAllowed = parsed.first(where: { $0.bundleID == Self.protectionIndicatorBundleID })?.isAllowed ?? true
+                    needsFlip = currentlyAllowed || self.lastProtectionFlipAt == .distantPast
+                }
+
+                if needsFlip && !self.isFlippingProtection {
+                    let now = Date()
+                    if forceProtectionFlip || now.timeIntervalSince(self.lastProtectionFlipAt) >= 15 {
+                        self.isFlippingProtection = true
+                        self.lastProtectionFlipAt = now
+                        defer { self.isFlippingProtection = false }
+                        if (try? self.liveFlipToHiddenSync(bundleID: Self.protectionIndicatorBundleID)) != nil {
+                            anyChanged = true
+                        }
+                    }
                 }
             }
 
@@ -320,9 +450,14 @@ final class MenuBarControlEngine {
         }
     }
 
-    func refreshMenuBarNow(completion: (@MainActor () -> Void)? = nil) {
+    func refreshMenuBarNow(rehideProtection: Bool = false, completion: (@MainActor () -> Void)? = nil) {
         workQueue.async {
             self.restartMenuBarAgent(throttled: false)
+            if rehideProtection && PermissionHelper.hasFullDiskAccess {
+                Thread.sleep(forTimeInterval: 2.0)
+                self.writeProtectionVisibility(false)
+                _ = try? self.liveFlipToHiddenSync(bundleID: Self.protectionIndicatorBundleID)
+            }
             if let completion {
                 DispatchQueue.main.async { completion() }
             }
