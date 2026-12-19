@@ -34,6 +34,7 @@ if [[ "$RUN_TESTS" == "1" ]]; then
     -framework ApplicationServices \
     "$ROOT_DIR/Sources/Models.swift" \
     "$ROOT_DIR/Sources/AppSettings.swift" \
+    "$ROOT_DIR/Sources/MenuBarEventWatcher.swift" \
     "$ROOT_DIR/Sources/MenuBarControlEngine.swift" \
     "$ROOT_DIR/Sources/LiveActivityEngine.swift" \
     "$ROOT_DIR/Sources/UpdateManager.swift" \
@@ -51,6 +52,7 @@ swiftc \
   -framework SwiftUI \
   "$ROOT_DIR/Sources/Models.swift" \
   "$ROOT_DIR/Sources/AppSettings.swift" \
+  "$ROOT_DIR/Sources/MenuBarEventWatcher.swift" \
   "$ROOT_DIR/Sources/MenuBarControlEngine.swift" \
   "$ROOT_DIR/Sources/LiveActivityEngine.swift" \
   "$ROOT_DIR/Sources/UpdateManager.swift" \

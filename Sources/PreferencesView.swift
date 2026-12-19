@@ -9,6 +9,7 @@ struct PreferencesView: View {
 
     @State private var selectedTab: PrefTab = .menuBar
     @State private var fullDiskGranted = PermissionHelper.hasFullDiskAccess
+    @State private var accessibilityGranted = PermissionHelper.isAccessibilityTrusted
     @State private var menuBarApps: [MenuBarAppItem] = []
     @State private var liveClients: [LiveActivityClient] = []
     @State private var searchText: String = ""
@@ -489,6 +490,7 @@ struct PreferencesView: View {
                     Spacer()
                     Button("刷新") {
                         fullDiskGranted = PermissionHelper.hasFullDiskAccess
+                        accessibilityGranted = PermissionHelper.isAccessibilityTrusted
                     }
                     .controlSize(.small)
                 }
@@ -504,6 +506,22 @@ struct PreferencesView: View {
                     if !fullDiskGranted {
                         Button("前往授权") {
                             PermissionHelper.openFullDiskAccessSettings()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                HStack {
+                    Label(
+                        accessibilityGranted ? "辅助功能权限（防反弹校验）：已授权" : "辅助功能权限（可选，防反弹校验）：未授权",
+                        systemImage: accessibilityGranted ? "checkmark.circle.fill" : "circle.dashed"
+                    )
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(accessibilityGranted ? .green : .secondary)
+                    Spacer()
+                    if !accessibilityGranted {
+                        Button("前往授权") {
+                            PermissionHelper.openAccessibilitySettings()
                         }
                         .controlSize(.small)
                     }
@@ -564,6 +582,7 @@ struct PreferencesView: View {
 
     private func refreshAll() {
         fullDiskGranted = PermissionHelper.hasFullDiskAccess
+        accessibilityGranted = PermissionHelper.isAccessibilityTrusted
         refreshMenuBarApps()
         refreshLiveClients()
     }

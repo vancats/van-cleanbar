@@ -27,6 +27,10 @@ final class MenuBarControlEngine {
     private var lastRestartAt: Date = .distantPast
     private var lastProtectionFlipAt: Date = .distantPast
     private var isFlippingProtection = false
+    private var consecutiveFlipFailures = 0
+    private var lastMenuBarAgentPID: pid_t = 0
+    private var lastAXVisualAgentPID: pid_t = 0
+    weak var eventWatcher: MenuBarEventWatcher?
 
     // MARK: - Pure TrackedApplications Codec (unit-testable)
 
@@ -271,9 +275,17 @@ final class MenuBarControlEngine {
     /// MenuBarAgent (restarting causes AXVisualSupportAgent to re-register its fallback icon).
     private func liveFlipToHiddenSync(bundleID: String) throws {
         let current = try readTrackedArray()
+        let waiter = eventWatcher?.armTrackedPrefsWaiter()
         let onRes = Self.updatingTrackedEntries(current, bundleID: bundleID, allowed: true)
         try writeTrackedArray(onRes.entries)
-        Thread.sleep(forTimeInterval: 1.2)
+        if let waiter {
+            // Wait until MenuBarAgent logs that it noticed trackedApplications changed (fallback 1.0s)
+            if waiter.wait(timeout: .now() + 1.0) == .success {
+                Thread.sleep(forTimeInterval: 0.12)
+            }
+        } else {
+            Thread.sleep(forTimeInterval: 1.0)
+        }
         let afterOn = (try? readTrackedArray()) ?? onRes.entries
         let offRes = Self.updatingTrackedEntries(afterOn, bundleID: bundleID, allowed: false)
         try writeTrackedArray(offRes.entries)
@@ -290,11 +302,13 @@ final class MenuBarControlEngine {
                 return
             }
             let now = Date()
-            if !forceFlip && now.timeIntervalSince(self.lastProtectionFlipAt) < 15 {
+            let minGap: TimeInterval = forceFlip ? 2.0 : 10.0
+            if now.timeIntervalSince(self.lastProtectionFlipAt) < minGap {
                 if let completion { DispatchQueue.main.async { completion(false) } }
                 return
             }
             if !forceFlip && AXIsProcessTrusted() && !self.isProtectionIndicatorVisibleOnScreen() {
+                self.consecutiveFlipFailures = 0
                 if let completion { DispatchQueue.main.async { completion(false) } }
                 return
             }
@@ -305,6 +319,23 @@ final class MenuBarControlEngine {
 
             self.writeProtectionVisibility(false)
             let ok = (try? self.liveFlipToHiddenSync(bundleID: Self.protectionIndicatorBundleID)) != nil
+
+            if AXIsProcessTrusted() {
+                Thread.sleep(forTimeInterval: 0.6)
+                if self.isProtectionIndicatorVisibleOnScreen() {
+                    self.consecutiveFlipFailures += 1
+                    if self.consecutiveFlipFailures >= 2 && Date().timeIntervalSince(self.lastRestartAt) >= 45 {
+                        self.consecutiveFlipFailures = 0
+                        self.restartMenuBarAgent(throttled: true)
+                        Thread.sleep(forTimeInterval: 2.0)
+                        self.writeProtectionVisibility(false)
+                        _ = try? self.liveFlipToHiddenSync(bundleID: Self.protectionIndicatorBundleID)
+                    }
+                } else {
+                    self.consecutiveFlipFailures = 0
+                }
+            }
+
             if let completion {
                 DispatchQueue.main.async { completion(ok) }
             }
@@ -398,13 +429,24 @@ final class MenuBarControlEngine {
 
             if hideProtectionIcon {
                 self.writeProtectionVisibility(false)
+
+                let currentMenuBarPID = NSRunningApplication.runningApplications(
+                    withBundleIdentifier: "com.apple.MenuBarAgent"
+                ).first?.processIdentifier ?? 0
+                let currentAXPID = NSRunningApplication.runningApplications(
+                    withBundleIdentifier: Self.protectionIndicatorBundleID
+                ).first?.processIdentifier ?? 0
+                let pidChanged = (currentMenuBarPID != 0 && currentMenuBarPID != self.lastMenuBarAgentPID)
+                    || (currentAXPID != 0 && currentAXPID != self.lastAXVisualAgentPID)
+                if currentMenuBarPID != 0 { self.lastMenuBarAgentPID = currentMenuBarPID }
+                if currentAXPID != 0 { self.lastAXVisualAgentPID = currentAXPID }
+
                 let needsFlip: Bool
-                if forceProtectionFlip {
+                if forceProtectionFlip || pidChanged {
                     needsFlip = true
                 } else if AXIsProcessTrusted() {
                     needsFlip = self.isProtectionIndicatorVisibleOnScreen()
                 } else {
-                    // Without Accessibility permission, check if entry was missing/allowed or first pass
                     let parsed = Self.parseTrackedEntries(entries)
                     let currentlyAllowed = parsed.first(where: { $0.bundleID == Self.protectionIndicatorBundleID })?.isAllowed ?? true
                     needsFlip = currentlyAllowed || self.lastProtectionFlipAt == .distantPast
@@ -412,7 +454,8 @@ final class MenuBarControlEngine {
 
                 if needsFlip && !self.isFlippingProtection {
                     let now = Date()
-                    if forceProtectionFlip || now.timeIntervalSince(self.lastProtectionFlipAt) >= 15 {
+                    let minGap: TimeInterval = (forceProtectionFlip || pidChanged) ? 2.0 : 10.0
+                    if now.timeIntervalSince(self.lastProtectionFlipAt) >= minGap {
                         self.isFlippingProtection = true
                         self.lastProtectionFlipAt = now
                         defer { self.isFlippingProtection = false }

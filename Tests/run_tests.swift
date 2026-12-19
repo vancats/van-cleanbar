@@ -4,6 +4,7 @@ import Foundation
 enum CleanBarTests {
     static func main() {
         testTrackedApplicationsCodec()
+        testEventWatcherLogClassifier()
         testLiveActivityHelpers()
         testAppSettingsPersistence()
         testUpdateManagerParsingAndVersionCompare()
@@ -48,6 +49,25 @@ enum CleanBarTests {
         expect(restored.changed, "restoring all should report changed")
         let parsedAfterRestore = MenuBarControlEngine.parseTrackedEntries(restored.entries)
         expect(parsedAfterRestore.allSatisfy(\.isAllowed), "all entries should be allowed after restore")
+    }
+
+    static func testEventWatcherLogClassifier() {
+        expect(
+            MenuBarEventWatcher.classifyLogLine("Filtering the log data using \"Showing the menu extra\"") == .none,
+            "ignore stream header"
+        )
+        expect(
+            MenuBarEventWatcher.classifyLogLine("2026-12-19 23:30:01 Df AXVisualSupportAgent[1083:1] Showing the menu extra") == .indicatorAppeared,
+            "detect AXVisualSupportAgent showing menu extra"
+        )
+        expect(
+            MenuBarEventWatcher.classifyLogLine("2026-12-19 23:30:01 Df MenuBarAgent[512:1] Registered new scene: com.apple.accessibility.AXVisualSupportAgent") == .indicatorAppeared,
+            "detect MenuBarAgent scene registration"
+        )
+        expect(
+            MenuBarEventWatcher.classifyLogLine("2026-12-19 23:30:01 Df MenuBarAgent[512:1] Preferences: changed 'trackedApplications'") == .trackedPreferencesChanged,
+            "detect trackedApplications preference change"
+        )
     }
 
     static func testLiveActivityHelpers() {

@@ -20,10 +20,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let liveActivityEngine = LiveActivityEngine()
     private let updateManager = UpdateManager()
 
+    private var eventWatcher: MenuBarEventWatcher?
+    private var pendingEventTasks: [DispatchWorkItem] = []
     private var statusItem: NSStatusItem?
     private var preferencesWindow: NSWindow?
     private var guardTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if forwardToExistingInstanceIfNeeded() {
@@ -64,11 +67,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         guardTimer?.invalidate()
         guardTimer = nil
+        pendingEventTasks.forEach { $0.cancel() }
+        pendingEventTasks.removeAll()
+        eventWatcher?.stop()
+        eventWatcher = nil
         let nc = NSWorkspace.shared.notificationCenter
         for obs in workspaceObservers {
             nc.removeObserver(obs)
         }
         workspaceObservers.removeAll()
+        let dnc = DistributedNotificationCenter.default()
+        for obs in distributedObservers {
+            dnc.removeObserver(obs)
+        }
+        distributedObservers.removeAll()
     }
 
     // MARK: - Single Instance Reopen
@@ -117,12 +129,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func startBackgroundGuard() {
+        let watcher = MenuBarEventWatcher { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleIndicatorLogEvent()
+            }
+        }
+        eventWatcher = watcher
+        menuBarEngine.eventWatcher = watcher
+        watcher.start()
+
         let nc = NSWorkspace.shared.notificationCenter
         workspaceObservers.append(
             nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.enforceAllRules(forceProtectionFlip: true)
                     try? await Task.sleep(for: .seconds(4))
+                    self?.enforceAllRules(forceProtectionFlip: true)
+                }
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(1.5))
                     self?.enforceAllRules(forceProtectionFlip: true)
                 }
             }
@@ -142,11 +171,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         )
 
+        let dnc = DistributedNotificationCenter.default()
+        distributedObservers.append(
+            dnc.addObserver(
+                forName: Notification.Name("com.apple.screenIsUnlocked"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(1.5))
+                    self?.enforceAllRules(forceProtectionFlip: true)
+                }
+            }
+        )
+
         guardTimer?.invalidate()
         guardTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.enforceAllRules(forceProtectionFlip: false)
             }
+        }
+    }
+
+    private func handleIndicatorLogEvent() {
+        let cfg = store.settings
+        guard cfg.hideProtectionIcon || cfg.liveActivityMode != .shown else { return }
+
+        pendingEventTasks.forEach { $0.cancel() }
+        let schedule: [(TimeInterval, () -> Void)] = [
+            (0.3, { [weak self] in
+                guard let self else { return }
+                self.liveActivityEngine.applyMode(self.store.settings.liveActivityMode)
+                if self.store.settings.hideProtectionIcon {
+                    self.menuBarEngine.hideProtectionIndicatorNow(forceFlip: true)
+                }
+            }),
+            (2.4, { [weak self] in
+                guard let self else { return }
+                self.liveActivityEngine.applyMode(self.store.settings.liveActivityMode)
+                if self.store.settings.hideProtectionIcon {
+                    self.menuBarEngine.hideProtectionIndicatorNow(forceFlip: true)
+                }
+            }),
+        ]
+        pendingEventTasks = schedule.map { delay, action in
+            let item = DispatchWorkItem(block: action)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+            return item
         }
     }
 
