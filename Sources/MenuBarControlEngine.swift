@@ -28,7 +28,25 @@ final class MenuBarControlEngine {
     private var lastProtectionFlipAt: Date = .distantPast
     private var isFlippingProtection = false
     private var consecutiveFlipFailures = 0
+    private var didInitialUnverifiedFlip = false
     weak var eventWatcher: MenuBarEventWatcher?
+
+    static func debugLog(_ message: String) {
+        let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("cleanbar.log")
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let line = "[\(ts)] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if FileManager.default.fileExists(atPath: logURL.path),
+           let fh = try? FileHandle(forWritingTo: logURL) {
+            fh.seekToEndOfFile()
+            fh.write(data)
+            try? fh.close()
+        } else {
+            try? data.write(to: logURL, options: .atomic)
+        }
+    }
 
     // MARK: - Pure TrackedApplications Codec (unit-testable)
 
@@ -289,11 +307,18 @@ final class MenuBarControlEngine {
         try writeTrackedArray(offRes.entries)
     }
 
-    /// Only performs a live `true -> false` flip when the protection indicator is actually verified
-    /// to be on screen (via Accessibility), so the menu bar never flashes when already hidden.
-    func hideProtectionIndicatorIfVisible(completion: (@MainActor (Bool) -> Void)? = nil) {
+    /// Performs a live `true -> false` flip when:
+    /// - Accessibility is granted AND the icon is verified visible on screen (zero false flips), OR
+    /// - Accessibility is not granted AND `allowUnverifiedEventFlip` is true (only on explicit
+    ///   `AXVisualSupportAgent` appearance log events or initial launch, with cooldown).
+    func hideProtectionIndicatorIfNeeded(
+        allowUnverifiedEventFlip: Bool = false,
+        reason: String = "check",
+        completion: (@MainActor (Bool) -> Void)? = nil
+    ) {
         workQueue.async {
             guard PermissionHelper.hasFullDiskAccess else {
+                Self.debugLog("skip(\(reason)): no Full Disk Access")
                 if let completion { DispatchQueue.main.async { completion(false) } }
                 return
             }
@@ -315,21 +340,24 @@ final class MenuBarControlEngine {
                 }
             }
 
-            // Never blind-flip to `true` without confirming via AX that the icon is actually visible,
-            // otherwise writing `true` causes a visible menu bar jump even when nothing was showing.
-            guard AXIsProcessTrusted() else {
-                if let completion { DispatchQueue.main.async { completion(false) } }
-                return
-            }
-
-            guard self.isProtectionIndicatorVisibleOnScreen() else {
-                self.consecutiveFlipFailures = 0
-                if let completion { DispatchQueue.main.async { completion(false) } }
-                return
+            let axTrusted = AXIsProcessTrusted()
+            if axTrusted {
+                guard self.isProtectionIndicatorVisibleOnScreen() else {
+                    self.consecutiveFlipFailures = 0
+                    if let completion { DispatchQueue.main.async { completion(false) } }
+                    return
+                }
+            } else {
+                guard allowUnverifiedEventFlip else {
+                    if let completion { DispatchQueue.main.async { completion(false) } }
+                    return
+                }
             }
 
             let now = Date()
-            if now.timeIntervalSince(self.lastProtectionFlipAt) < 10.0 {
+            let cooldown: TimeInterval = axTrusted ? 8.0 : 12.0
+            if now.timeIntervalSince(self.lastProtectionFlipAt) < cooldown {
+                Self.debugLog("skip(\(reason)): cooldown (ax=\(axTrusted))")
                 if let completion { DispatchQueue.main.async { completion(false) } }
                 return
             }
@@ -338,17 +366,23 @@ final class MenuBarControlEngine {
             self.lastProtectionFlipAt = now
             defer { self.isFlippingProtection = false }
 
+            Self.debugLog("flip(\(reason)): starting live true->false flip (ax=\(axTrusted))")
             let ok = (try? self.liveFlipToHiddenSync(bundleID: Self.protectionIndicatorBundleID)) != nil
+            Self.debugLog("flip(\(reason)): completed ok=\(ok)")
 
-            Thread.sleep(forTimeInterval: 0.6)
-            if self.isProtectionIndicatorVisibleOnScreen() {
-                self.consecutiveFlipFailures += 1
-                if self.consecutiveFlipFailures >= 2 && Date().timeIntervalSince(self.lastRestartAt) >= 60 {
+            if axTrusted {
+                Thread.sleep(forTimeInterval: 0.6)
+                if self.isProtectionIndicatorVisibleOnScreen() {
+                    self.consecutiveFlipFailures += 1
+                    Self.debugLog("flip(\(reason)): still visible after flip (failures=\(self.consecutiveFlipFailures))")
+                    if self.consecutiveFlipFailures >= 2 && Date().timeIntervalSince(self.lastRestartAt) >= 60 {
+                        self.consecutiveFlipFailures = 0
+                        Self.debugLog("flip(\(reason)): escalating to throttled MenuBarAgent restart")
+                        self.restartMenuBarAgent(throttled: true)
+                    }
+                } else {
                     self.consecutiveFlipFailures = 0
-                    self.restartMenuBarAgent(throttled: true)
                 }
-            } else {
-                self.consecutiveFlipFailures = 0
             }
 
             if let completion {
@@ -447,18 +481,29 @@ final class MenuBarControlEngine {
                 try? self.writeTrackedArray(entries)
             }
 
-            // Only live-flip when AX confirms the icon is actually visible on screen.
-            if hideProtectionIcon,
-               AXIsProcessTrusted(),
-               !self.isFlippingProtection,
-               self.isProtectionIndicatorVisibleOnScreen() {
-                let now = Date()
-                if now.timeIntervalSince(self.lastProtectionFlipAt) >= 10.0 {
-                    self.isFlippingProtection = true
-                    self.lastProtectionFlipAt = now
-                    defer { self.isFlippingProtection = false }
-                    if (try? self.liveFlipToHiddenSync(bundleID: Self.protectionIndicatorBundleID)) != nil {
-                        anyChanged = true
+            // Perform live flip only when AX confirms the icon is visible, or once on initial launch without AX.
+            if hideProtectionIcon && !self.isFlippingProtection {
+                let axTrusted = AXIsProcessTrusted()
+                let shouldFlip: Bool
+                if axTrusted {
+                    shouldFlip = self.isProtectionIndicatorVisibleOnScreen()
+                } else if !self.didInitialUnverifiedFlip {
+                    self.didInitialUnverifiedFlip = true
+                    shouldFlip = true
+                } else {
+                    shouldFlip = false
+                }
+
+                if shouldFlip {
+                    let now = Date()
+                    if now.timeIntervalSince(self.lastProtectionFlipAt) >= 8.0 {
+                        self.isFlippingProtection = true
+                        self.lastProtectionFlipAt = now
+                        defer { self.isFlippingProtection = false }
+                        Self.debugLog("enforceRules: live flip (ax=\(axTrusted))")
+                        if (try? self.liveFlipToHiddenSync(bundleID: Self.protectionIndicatorBundleID)) != nil {
+                            anyChanged = true
+                        }
                     }
                 }
             }

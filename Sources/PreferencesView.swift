@@ -130,6 +130,8 @@ struct PreferencesView: View {
         VStack(alignment: .leading, spacing: 12) {
             if !fullDiskGranted {
                 permissionCard
+            } else if !accessibilityGranted {
+                accessibilityHintBar
             }
 
             HStack {
@@ -344,6 +346,31 @@ struct PreferencesView: View {
             RoundedRectangle(cornerRadius: 9)
                 .stroke(Color.orange.opacity(0.28), lineWidth: 1)
         )
+    }
+
+    private var accessibilityHintBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "hand.raised.circle.fill")
+                .font(.system(size: 14))
+                .foregroundStyle(Color.accentColor)
+            Text("建议开启「辅助功能」权限，可精准检测保护覆盖图标是否残留并彻底避免误翻跳动")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer()
+            Button("前往授权") {
+                PermissionHelper.openAccessibilitySettings()
+            }
+            .controlSize(.small)
+            Button("刷新") {
+                refreshAll()
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor.opacity(0.2), lineWidth: 1))
     }
 
     // MARK: - 实时活动（保护覆盖蓝色胶囊）

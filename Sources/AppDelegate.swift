@@ -42,6 +42,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.applySettings(settings)
         }
 
+        MenuBarControlEngine.debugLog(
+            "launch v\(UpdateManager.currentVersion): FDA=\(PermissionHelper.hasFullDiskAccess) AX=\(PermissionHelper.isAccessibilityTrusted) hideProt=\(store.settings.hideProtectionIcon)"
+        )
         applySettings(store.settings)
         startBackgroundGuard()
 
@@ -208,27 +211,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        // Only check & remove when AXVisualSupportAgent itself reported showing/connecting.
-        let schedule: [(TimeInterval, () -> Void)] = [
-            (0.4, { [weak self] in
-                guard let self else { return }
-                self.liveActivityEngine.applyMode(self.store.settings.liveActivityMode)
-                if self.store.settings.hideProtectionIcon {
-                    self.menuBarEngine.hideProtectionIndicatorIfVisible()
-                }
-            }),
-            (2.5, { [weak self] in
-                guard let self else { return }
-                if self.store.settings.hideProtectionIcon {
-                    self.menuBarEngine.hideProtectionIndicatorIfVisible()
-                }
-            }),
-        ]
-        pendingEventTasks = schedule.map { delay, action in
-            let item = DispatchWorkItem(block: action)
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
-            return item
+        // Only react when AXVisualSupportAgent itself reported showing/connecting.
+        // Single debounced pass (no blind second flip) to avoid repeated menu bar jumps.
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.liveActivityEngine.applyMode(self.store.settings.liveActivityMode)
+            if self.store.settings.hideProtectionIcon {
+                self.menuBarEngine.hideProtectionIndicatorIfNeeded(
+                    allowUnverifiedEventFlip: true,
+                    reason: "logEvent"
+                )
+            }
         }
+        pendingEventTasks = [item]
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
     }
 
     private func enforceAllRules() {
