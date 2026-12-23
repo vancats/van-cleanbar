@@ -6,11 +6,12 @@ import os
 final class MenuBarEventWatcher {
     enum EventKind: Equatable {
         case indicatorAppeared
+        case liveActivityActivated
         case trackedPreferencesChanged
         case none
     }
 
-    private let onIndicatorEvent: @Sendable () -> Void
+    private let onIndicatorEvent: @Sendable (EventKind) -> Void
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let pendingPrefsWaiter = OSAllocatedUnfairLock<DispatchSemaphore?>(initialState: nil)
 
@@ -21,7 +22,7 @@ final class MenuBarEventWatcher {
 
     private static let predicate = #"(process == "MenuBarAgent" AND ((category == "SystemItemMenuBarPreferences" AND eventMessage CONTAINS "trackedApplications") OR (category == "ProcessWorkspace" AND eventMessage CONTAINS "Registered new scene" AND eventMessage CONTAINS "AXVisualSupportAgent") OR (category == "liveActivities" AND eventMessage CONTAINS "active") OR (category == "scenes" AND eventMessage CONTAINS "clientDidConnectWith" AND eventMessage CONTAINS "AXVisualSupportAgent"))) OR (process == "AXVisualSupportAgent" AND eventMessage CONTAINS "Showing the menu extra")"#
 
-    init(onIndicatorEvent: @escaping @Sendable () -> Void) {
+    init(onIndicatorEvent: @escaping @Sendable (EventKind) -> Void) {
         self.onIndicatorEvent = onIndicatorEvent
     }
 
@@ -41,7 +42,7 @@ final class MenuBarEventWatcher {
                 return .indicatorAppeared
             }
             if line.contains(": active") {
-                return .indicatorAppeared
+                return .liveActivityActivated
             }
         }
         return .none
@@ -108,14 +109,15 @@ final class MenuBarEventWatcher {
             }
             guard let self else { return }
             for line in lines {
-                switch Self.classifyLogLine(line) {
+                let kind = Self.classifyLogLine(line)
+                switch kind {
                 case .trackedPreferencesChanged:
                     self.pendingPrefsWaiter.withLock { waiter in
                         waiter?.signal()
                         waiter = nil
                     }
-                case .indicatorAppeared:
-                    self.onIndicatorEvent()
+                case .indicatorAppeared, .liveActivityActivated:
+                    self.onIndicatorEvent(kind)
                 case .none:
                     break
                 }

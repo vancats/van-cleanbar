@@ -68,6 +68,10 @@ enum CleanBarTests {
             MenuBarEventWatcher.classifyLogLine("2026-12-19 23:30:01 Df MenuBarAgent[512:1] Preferences: changed 'trackedApplications'") == .trackedPreferencesChanged,
             "detect trackedApplications preference change"
         )
+        expect(
+            MenuBarEventWatcher.classifyLogLine("2026-12-19 23:30:01 Df MenuBarAgent[512:1] liveActivity state: active") == .liveActivityActivated,
+            "classify liveActivity activation separately from icon appearance"
+        )
     }
 
     static func testLiveActivityHelpers() {

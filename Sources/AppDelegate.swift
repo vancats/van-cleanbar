@@ -125,13 +125,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             removeStatusItem()
         }
-        enforceAllRules(forceProtectionFlip: true)
+        enforceAllRules()
     }
 
     private func startBackgroundGuard() {
-        let watcher = MenuBarEventWatcher { [weak self] in
+        let watcher = MenuBarEventWatcher { [weak self] kind in
             Task { @MainActor [weak self] in
-                self?.handleIndicatorLogEvent()
+                self?.handleLogEvent(kind)
             }
         }
         eventWatcher = watcher
@@ -142,9 +142,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         workspaceObservers.append(
             nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.enforceAllRules(forceProtectionFlip: true)
+                    self?.enforceAllRules()
                     try? await Task.sleep(for: .seconds(4))
-                    self?.enforceAllRules(forceProtectionFlip: true)
+                    self?.enforceAllRules()
                 }
             }
         )
@@ -152,7 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             nc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(1.5))
-                    self?.enforceAllRules(forceProtectionFlip: true)
+                    self?.enforceAllRules()
                 }
             }
         )
@@ -165,7 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.liveActivityEngine.applyMode(self.store.settings.liveActivityMode)
                     if bid == "com.apple.MenuBarAgent" || bid == MenuBarControlEngine.protectionIndicatorBundleID {
                         try? await Task.sleep(for: .seconds(1.5))
-                        self.enforceAllRules(forceProtectionFlip: true)
+                        self.enforceAllRules()
                     }
                 }
             }
@@ -180,7 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(1.5))
-                    self?.enforceAllRules(forceProtectionFlip: true)
+                    self?.enforceAllRules()
                 }
             }
         )
@@ -188,29 +188,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guardTimer?.invalidate()
         guardTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.enforceAllRules(forceProtectionFlip: false)
+                self?.enforceAllRules()
             }
         }
     }
 
-    private func handleIndicatorLogEvent() {
+    private func handleLogEvent(_ kind: MenuBarEventWatcher.EventKind) {
         let cfg = store.settings
         guard cfg.hideProtectionIcon || cfg.liveActivityMode != .shown else { return }
 
         pendingEventTasks.forEach { $0.cancel() }
+        if kind == .liveActivityActivated {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.liveActivityEngine.applyMode(self.store.settings.liveActivityMode)
+            }
+            pendingEventTasks = [item]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
+            return
+        }
+
+        // Only check & remove when AXVisualSupportAgent itself reported showing/connecting.
         let schedule: [(TimeInterval, () -> Void)] = [
-            (0.3, { [weak self] in
+            (0.4, { [weak self] in
                 guard let self else { return }
                 self.liveActivityEngine.applyMode(self.store.settings.liveActivityMode)
                 if self.store.settings.hideProtectionIcon {
-                    self.menuBarEngine.hideProtectionIndicatorNow(forceFlip: true)
+                    self.menuBarEngine.hideProtectionIndicatorIfVisible()
                 }
             }),
-            (2.4, { [weak self] in
+            (2.5, { [weak self] in
                 guard let self else { return }
-                self.liveActivityEngine.applyMode(self.store.settings.liveActivityMode)
                 if self.store.settings.hideProtectionIcon {
-                    self.menuBarEngine.hideProtectionIndicatorNow(forceFlip: true)
+                    self.menuBarEngine.hideProtectionIndicatorIfVisible()
                 }
             }),
         ]
@@ -221,13 +231,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func enforceAllRules(forceProtectionFlip: Bool) {
+    private func enforceAllRules() {
         let cfg = store.settings
         liveActivityEngine.applyMode(cfg.liveActivityMode)
         menuBarEngine.enforceRules(
             hideProtectionIcon: cfg.hideProtectionIcon,
-            enforcedHiddenBundleIDs: cfg.enforcedHiddenBundleIDs,
-            forceProtectionFlip: forceProtectionFlip
+            enforcedHiddenBundleIDs: cfg.enforcedHiddenBundleIDs
         )
     }
 
